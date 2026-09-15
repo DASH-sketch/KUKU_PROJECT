@@ -278,6 +278,23 @@ with st.sidebar:
         else:
             st.warning("⚠️ Select a batch or date range")
 
+    st.divider()
+    st.markdown("<p style='color:#8b949e; font-size:11px; text-transform:uppercase; letter-spacing:0.08em;'>AI Analysis</p>",
+                unsafe_allow_html=True)
+    ai_export_mode = st.toggle(
+        "📥 Export for AI Analysis",
+        value=False,
+        help="Generates a structured data summary you can paste into Claude, ChatGPT, or any AI to get analysis and recommendations"
+    )
+    ai_export_scope = None
+    if ai_export_mode:
+        ai_export_scope = st.radio(
+            "Summary scope",
+            ["Per-batch", "Whole farm rollup"],
+            index=0,
+            label_visibility="collapsed"
+        )
+
 # ============================================================================
 # HEADER
 # ============================================================================
@@ -502,6 +519,154 @@ M = get_metrics()
 birds = M['total_sold'] if M['total_sold'] > 0 else 1
 
 # ============================================================================
+# AI ANALYSIS EXPORT — builds structured summary for pasting into an AI
+# ============================================================================
+
+def build_ai_summary(scope):
+    """
+    Builds a compact structured summary of current filtered data.
+    Reuses M (metrics dict) and dataframes already computed above —
+    no duplicate queries, no extra database load.
+    """
+    import json as _json
+
+    def safe_float(v):
+        try: return round(float(v), 2)
+        except: return 0
+
+    summary = {
+        "report_generated": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "period": {"start": str(date_start), "end": str(date_end)},
+        "scope": scope,
+    }
+
+    # ── Mortality context (shared across scopes) ──
+    total_dead = safe_int(mortality_df['quantitydied'].sum()) if not mortality_df.empty else 0
+    mortality_reasons = {}
+    if not mortality_df.empty:
+        mortality_reasons = mortality_df.groupby('reason')['quantitydied'].sum().to_dict()
+        mortality_reasons = {k: int(v) for k, v in mortality_reasons.items()}
+
+    # ── Weight progress ──
+    weight_progress = []
+    if not weight_df.empty:
+        targets = {7: 200, 14: 550, 21: 1250}
+        for _, row in weight_df.iterrows():
+            day = int(row['dayofcycle']) if pd.notna(row['dayofcycle']) else None
+            weight_progress.append({
+                "day_of_cycle": day,
+                "actual_g": safe_float(row['averageweightperbird']),
+                "target_g": targets.get(day)
+            })
+
+    # ── Feed store status ──
+    feed_store = []
+    if not feed_stock_df.empty:
+        for _, row in feed_stock_df.iterrows():
+            balance = safe_float(row['balance_kg'])
+            total_in = safe_float(row['total_in_kg'])
+            avg_daily = safe_float(row['avg_daily_kg'])
+            days_left = int(balance / avg_daily) if avg_daily > 0 else None
+            status = "out_of_stock" if balance <= 0 else                      "low_stock" if balance <= total_in * 0.10 else "ok"
+            feed_store.append({
+                "batch": row['batchname'],
+                "feed_type": row['feedtype'],
+                "balance_kg": balance,
+                "days_left": days_left,
+                "status": status
+            })
+
+    # ── Top buyers ──
+    top_buyers = []
+    if not sales_df.empty and 'buyername' in sales_df.columns:
+        try:
+            bdf = sales_df.groupby('buyername').agg(
+                birds=('quantitysold','sum'), revenue=('totalrevenue','sum')
+            ).sort_values('birds', ascending=False).head(5).reset_index()
+            total_birds_sold = M['total_sold'] if M['total_sold'] > 0 else 1
+            for _, r in bdf.iterrows():
+                top_buyers.append({
+                    "name": r['buyername'],
+                    "birds": safe_int(r['birds']),
+                    "pct_of_sales": round(safe_int(r['birds']) / total_birds_sold * 100, 1)
+                })
+        except:
+            pass
+
+    # ── Expense category breakdown ──
+    expense_categories = {}
+    if not expenses_df.empty:
+        cat_sums = expenses_df.groupby('category')['amount'].sum()
+        expense_categories = {k: safe_int(v) for k, v in cat_sums.items()}
+
+    core_block = {
+        "birds_sold": M['total_sold'],
+        "revenue_tzs": M['total_revenue'],
+        "chick_cost_tzs": M['chick_cost'],
+        "feed_cost_tzs": M['feed_cost'],
+        "other_expenses_tzs": M['op_expenses'],
+        "total_expenses_tzs": M['total_expenses'],
+        "gross_profit_tzs": M['gross_profit'],
+        "gross_margin_pct": round(M['gross_margin'], 1),
+        "net_profit_tzs": M['profit'],
+        "net_margin_pct": round(M['margin'], 1),
+        "avg_price_per_bird_tzs": round(M['avg_price'], 0),
+        "mortality": {
+            "total_deaths": total_dead,
+            "by_reason": mortality_reasons
+        },
+        "weight_progress": weight_progress,
+        "feed_store": feed_store,
+        "buyer_concentration_pct": round(M['concentration'], 1),
+        "unique_buyers": M['unique_buyers'],
+        "top_buyers": top_buyers,
+        "expense_breakdown": expense_categories,
+        "demand_score": M['demand_score'],
+    }
+
+    if scope == "Per-batch":
+        summary["batches"] = []
+        target_ids = selected_ids if selected_ids else all_batches['batchid'].tolist()
+        for bid in target_ids:
+            binfo_rows = all_batches[all_batches['batchid'] == bid]
+            if binfo_rows.empty:
+                continue
+            binfo = binfo_rows.iloc[0]
+            b_sales = sales_df[sales_df['batchid'] == bid] if not sales_df.empty else pd.DataFrame()
+            b_feed  = feed_log_df[feed_log_df['batchid'] == bid] if not feed_log_df.empty else pd.DataFrame()
+            b_exp   = expenses_df[expenses_df['batchid'] == bid] if not expenses_df.empty else pd.DataFrame()
+            b_mort  = mortality_df[mortality_df['batchid'] == bid] if not mortality_df.empty else pd.DataFrame()
+
+            b_rev  = safe_int(b_sales['totalrevenue'].sum()) if not b_sales.empty else 0
+            b_sold = safe_int(b_sales['quantitysold'].sum()) if not b_sales.empty else 0
+            b_fc   = safe_int(b_feed['feedcost'].sum()) if not b_feed.empty else 0
+            b_oe   = safe_int(b_exp['amount'].sum()) if not b_exp.empty else 0
+            b_dead = safe_int(b_mort['quantitydied'].sum()) if not b_mort.empty else 0
+            b_started = safe_int(binfo['quantitychicksstarted'])
+            b_profit = b_rev - b_fc - b_oe
+
+            summary["batches"].append({
+                "batch_name": binfo['batchname'],
+                "status": binfo['status'],
+                "birds_started": b_started,
+                "current_quantity": safe_int(binfo['currentquantity']) if pd.notna(binfo['currentquantity']) else None,
+                "birds_sold": b_sold,
+                "revenue_tzs": b_rev,
+                "feed_cost_tzs": b_fc,
+                "other_expenses_tzs": b_oe,
+                "net_profit_tzs": b_profit,
+                "margin_pct": round(b_profit / b_rev * 100, 1) if b_rev > 0 else None,
+                "deaths": b_dead,
+                "mortality_rate_pct": round(b_dead / b_started * 100, 2) if b_started > 0 else 0,
+                "feed_store": [f for f in feed_store if f['batch'] == binfo['batchname']],
+            })
+    else:
+        # Whole farm rollup — core_block already covers this
+        summary["farm_summary"] = core_block
+
+    return _json.dumps(summary, indent=2, default=str)
+
+# ============================================================================
 # HELPER: metric card HTML
 # ============================================================================
 
@@ -512,6 +677,50 @@ def mcard(label, value, sub="", color="var(--accent-green)"):
         <div class="metric-value" style="color:{color};">{value}</div>
         <div class="metric-sub">{sub}</div>
     </div>"""
+
+# ============================================================================
+# AI ANALYSIS EXPORT DISPLAY — shown instead of tabs when toggle is on
+# ============================================================================
+
+if ai_export_mode:
+    st.markdown("## 📥 AI Analysis Export")
+    st.markdown(
+        "<p style='color:#8b949e;font-size:13px;'>"
+        "Copy this summary and paste it into Claude, ChatGPT, or any AI assistant along with your question — "
+        "e.g. \"What should I focus on this week?\" or \"Why is my margin low?\"</p>",
+        unsafe_allow_html=True
+    )
+
+    try:
+        summary_json = build_ai_summary(ai_export_scope)
+
+        st.text_area(
+            f"Summary — {ai_export_scope}",
+            value=summary_json,
+            height=420,
+            help="Click inside, Ctrl+A to select all, Ctrl+C to copy"
+        )
+
+        st.download_button(
+            "⬇️ Download as .json",
+            data=summary_json,
+            file_name=f"kuku_summary_{date_start}_{date_end}.json",
+            mime="application/json"
+        )
+
+        with st.expander("💡 Example questions to ask the AI"):
+            st.markdown("""
+            - What's the biggest thing hurting my profit this period?
+            - Is my mortality rate normal or should I be worried?
+            - Which feed type is at risk of running out soonest?
+            - Am I too dependent on one buyer?
+            - Compare my batches — which one is performing best?
+            """)
+
+    except Exception as e:
+        st.error(f"Could not build summary: {e}")
+
+    st.stop()
 
 # ============================================================================
 # TAB: OVERVIEW
