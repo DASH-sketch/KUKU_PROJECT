@@ -222,7 +222,7 @@ with st.sidebar:
 
     # ── Load all batches ──
     all_batches = fetch_data("""
-        SELECT batchid, batchname, quantitychicksstarted, datestarted, dateended, status
+        SELECT batchid, batchname, quantitychicksstarted, currentquantity, datestarted, dateended, status
         FROM public.batches_detailed
         ORDER BY datestarted DESC
     """)
@@ -649,7 +649,7 @@ def build_ai_summary(scope):
                 "batch_name": binfo['batchname'],
                 "status": binfo['status'],
                 "birds_started": b_started,
-                "current_quantity": safe_int(binfo['currentquantity']) if pd.notna(binfo['currentquantity']) else None,
+                "current_quantity": (safe_int(binfo['currentquantity']) if 'currentquantity' in binfo.index and pd.notna(binfo['currentquantity']) else None),
                 "birds_sold": b_sold,
                 "revenue_tzs": b_rev,
                 "feed_cost_tzs": b_fc,
