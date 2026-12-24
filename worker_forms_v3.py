@@ -12,6 +12,7 @@ import streamlit as st
 import psycopg2
 import os
 from datetime import datetime, date
+import pandas as pd
 
 st.set_page_config(
     page_title="KUKU Worker Forms",
@@ -280,6 +281,111 @@ def get_batch_feed_unit_cost(batchid, feedid):
         return None
 
 # ============================================================================
+# BUYER CALLS
+# ============================================================================
+
+CHANNELS = ["Middleman", "Retail", "Hotel/Restaurant", "Direct customer", "Other"]
+OUTCOMES = ["No answer", "Said no", "Promised, waiting", "Promised, did not come",
+            "Came, did not buy", "Came and bought"]
+
+def query(conn, sql, params=()):
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        cols = [c[0] for c in cur.description]
+        rows = cur.fetchall()
+        cur.close()
+        conn.commit()
+        return pd.DataFrame(rows, columns=cols)
+    except Exception:
+        conn.rollback()
+        raise
+
+def execute(conn, sql, params=()):
+    try:
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        cur.close()
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+def _sale_picker(conn, buyerid, batchid, key):
+    sales = query(conn, """SELECT saleid, datesold, quantitysold, unitprice FROM daily_sales
+        WHERE buyerid=%s AND batchid=%s
+          AND saleid NOT IN (SELECT saleid FROM buyer_calls WHERE saleid IS NOT NULL)
+        ORDER BY datesold DESC""", (buyerid, batchid))
+    if sales.empty:
+        st.info("No unlinked sale for this buyer and batch. You can save now; "
+                "enter the sale on the Daily Sales tab as usual.")
+        return None
+    labels = {int(r.saleid): f"{r.datesold}: {r.quantitysold} birds at {float(r.unitprice):,.0f}"
+              for r in sales.itertuples()}
+    return st.selectbox("Which sale?", list(labels), format_func=labels.get, key=key)
+
+def render_buyer_calls(conn):
+    st.subheader("Buyer calls")
+    batches = query(conn, "SELECT batchid, batchname FROM batches_detailed "
+                          "ORDER BY datestarted DESC LIMIT 4")
+    buyers = query(conn, "SELECT buyerid, buyername, location, sales_channel "
+                         "FROM buyers ORDER BY buyername")
+    if batches.empty or buyers.empty:
+        st.info("Add a batch and a buyer first.")
+        return
+    batch_names = {int(r.batchid): r.batchname for r in batches.itertuples()}
+    buyer_names = {int(r.buyerid): f"{r.buyername} - {r.location or 'no location'}"
+                   for r in buyers.itertuples()}
+
+    batchid = st.selectbox("Batch", list(batch_names), format_func=batch_names.get, key="call_batch")
+    buyerid = st.selectbox("Buyer", list(buyer_names), format_func=buyer_names.get, key="call_buyer")
+    call_date = st.date_input("Call date", date.today(), key="call_date")
+    outcome = st.radio("What happened?", OUTCOMES, key="call_outcome")
+    saleid = _sale_picker(conn, buyerid, batchid, "call_sale") if outcome == "Came and bought" else None
+    reason = ""
+    if outcome in ("Said no", "Came, did not buy"):
+        reason = st.text_input("Why?", key="call_reason")
+    notes = st.text_input("Notes (optional)", key="call_notes")
+    if st.button("Save call", type="primary"):
+        execute(conn, """INSERT INTO buyer_calls
+            (call_date, buyerid, batchid, outcome, reason, saleid, notes)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                (call_date, buyerid, batchid, outcome, reason or None, saleid, notes or None))
+        st.success("Call saved.")
+
+    waiting = query(conn, """SELECT c.call_id, c.call_date, c.buyerid, c.batchid, b.buyername
+        FROM buyer_calls c JOIN buyers b ON b.buyerid=c.buyerid
+        WHERE c.outcome='Promised, waiting' ORDER BY c.call_date""")
+    if not waiting.empty:
+        st.markdown("#### Waiting on a promise")
+        rows = {int(r.call_id): r for r in waiting.itertuples()}
+        call_id = st.selectbox("Call", list(rows), key="wait_call",
+                               format_func=lambda i: f"{rows[i].buyername}, called {rows[i].call_date}")
+        result = st.radio("Result", OUTCOMES[3:], key="wait_result")
+        sale = None
+        if result == "Came and bought":
+            sale = _sale_picker(conn, int(rows[call_id].buyerid), int(rows[call_id].batchid), "wait_sale")
+        if st.button("Update call"):
+            execute(conn, "UPDATE buyer_calls SET outcome=%s, saleid=%s WHERE call_id=%s",
+                    (result, sale, call_id))
+            st.success("Call updated.")
+
+    with st.expander("Set a buyer's sales channel"):
+        target = st.selectbox("Buyer", list(buyer_names), format_func=buyer_names.get, key="ch_buyer")
+        current = buyers.loc[buyers.buyerid == target, "sales_channel"].iloc[0]
+        channel = st.selectbox("Channel", CHANNELS, key=f"ch_value_{target}",
+                               index=CHANNELS.index(current) if current in CHANNELS else 0)
+        if st.button("Save channel"):
+            execute(conn, "UPDATE buyers SET sales_channel=%s WHERE buyerid=%s", (channel, target))
+            st.success("Channel saved.")
+
+    with st.expander("Last 5 calls"):
+        recent = query(conn, """SELECT c.call_date AS "Date", b.buyername AS "Buyer",
+            c.outcome AS "Outcome" FROM buyer_calls c JOIN buyers b ON b.buyerid=c.buyerid
+            ORDER BY c.call_id DESC LIMIT 5""")
+        st.table(recent)
+
+# ============================================================================
 # HEADER
 # ============================================================================
 
@@ -303,7 +409,8 @@ tabs = st.tabs([
     "💔 Mortality",
     "💸 Expenses",
     "⚠️ Critical Event",
-    "✅ Daily Checklist"
+    "✅ Daily Checklist",
+    "📞 Buyer Calls"
 ])
 
 # ============================================================================
@@ -919,7 +1026,7 @@ with tabs[3]:
     st.markdown("""
     <div class="form-header">
         <h2>💔 Mortality Report</h2>
-        <p>Record bird deaths</p>
+        <p>Record bird deaths and stolen birds</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -939,7 +1046,7 @@ with tabs[3]:
                 st.session_state[_k] = None
             st.rerun()
 
-    _reasons = ["Disease", "Accident", "Starvation", "Dehydration", "Unknown", "Other"]
+    _reasons = ["Disease", "Accident", "Starvation", "Dehydration", "Unknown", "Other", "Stolen"]
     _m_batch_default = st.session_state.get('edit_mort_batch') or list(batch_options.keys())[0]
     _m_batch_idx     = list(batch_options.keys()).index(_m_batch_default) if _m_batch_default in batch_options else 0
     _m_reason_default = st.session_state.get('edit_mort_reason') or "Unknown"
@@ -1441,6 +1548,20 @@ with tabs[6]:
             st.table(_df)
         else:
             st.caption("No checklists yet")
+
+# TAB 8: BUYER CALLS
+# ============================================================================
+
+with tabs[7]:
+    calls_conn = None
+    try:
+        calls_conn = fresh_conn()
+        render_buyer_calls(calls_conn)
+    except Exception as e:
+        st.error(f"❌ Buyer calls error: {e}")
+    finally:
+        if calls_conn:
+            calls_conn.close()
 
 # FOOTER
 # ============================================================================

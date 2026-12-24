@@ -183,6 +183,103 @@ def fetch_data(query):
         return pd.DataFrame()
 
 # ============================================================================
+# MARKET TAB (shows recorded sales, not demand)
+# ============================================================================
+
+CAME = ["Came, did not buy", "Came and bought"]
+
+def query(conn, sql, params=()):
+    cur = conn.cursor()
+    cur.execute(sql, params)
+    cols = [c[0] for c in cur.description]
+    rows = cur.fetchall()
+    cur.close()
+    return pd.DataFrame(rows, columns=cols)
+
+def batch_table(batches, sales, deaths):
+    rows = []
+    for b in batches.itertuples():
+        s = sales[sales.batchid == b.batchid]
+        gone = deaths[deaths.batchid == b.batchid]
+        stolen = int(gone.loc[gone.reason == "Stolen", "qty"].sum())
+        died = int(gone.qty.sum()) - stolen
+        sold = int(s.quantitysold.sum())
+        row = {"Batch": b.batchname, "Received": b.quantitychicksstarted, "Died": died,
+               "Stolen": stolen, "Sold": sold,
+               "Not accounted": b.quantitychicksstarted - died - stolen - sold,
+               "First sale age (days)": "-", "Days to sell": "-",
+               "Sold in 3 days": "-", "Sold in 7 days": "-", "Avg price": "-"}
+        if sold:
+            first, last = s.datesold.min(), s.datesold.max()
+            row["First sale age (days)"] = (first - b.datestarted).days
+            row["Days to sell"] = (last - first).days + 1
+            for n in (3, 7):
+                part = s[s.datesold <= first + timedelta(days=n - 1)].quantitysold.sum()
+                row[f"Sold in {n} days"] = f"{part / sold:.0%}"
+            row["Avg price"] = f"{s.revenue.sum() / sold:,.0f}"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+def buyer_table(sales, calls):
+    total = sales.quantitysold.sum()
+    rows = []
+    for (bid, name, channel), s in sales.groupby(["buyerid", "buyername", "channel"]):
+        c = calls[calls.buyerid == bid]
+        came = int(c.outcome.isin(CAME).sum())
+        promised = came + int((c.outcome == "Promised, did not come").sum())
+        birds = int(s.quantitysold.sum())
+        rows.append({"Buyer": name, "Channel": channel, "Birds": birds,
+                     "Share": f"{birds / total:.0%}", "Buying days": s.datesold.nunique(),
+                     "Avg price": f"{s.revenue.sum() / birds:,.0f}",
+                     "Came when expected": f"{came} of {promised}" if promised else "no calls yet"})
+    return pd.DataFrame(rows).sort_values("Birds", ascending=False)
+
+def render_market(conn):
+    batches = query(conn, "SELECT batchid, batchname, datestarted, quantitychicksstarted "
+                          "FROM batches_detailed ORDER BY datestarted DESC")
+    sales = query(conn, """SELECT s.batchid, s.datesold, s.quantitysold, s.totalrevenue AS revenue,
+        s.buyerid, COALESCE(b.buyername,'Unknown') AS buyername,
+        COALESCE(b.sales_channel,'Not set') AS channel
+        FROM daily_sales s LEFT JOIN buyers b ON b.buyerid=s.buyerid""")
+    deaths = query(conn, "SELECT batchid, reason, SUM(quantitydied) AS qty "
+                         "FROM daily_mortality GROUP BY batchid, reason")
+    calls = query(conn, "SELECT buyerid, outcome FROM buyer_calls")
+    if sales.empty:
+        st.info("No sales recorded yet. Log buyer calls as soon as birds are ready.")
+        return
+    sales["revenue"] = sales.revenue.astype(float)
+
+    recent = sales[sales.datesold > date.today() - timedelta(days=28)]
+    birds = int(recent.quantitysold.sum())
+    a, b, c = st.columns(3)
+    a.metric("Birds sold, last 28 days", f"{birds:,}")
+    b.metric("Avg price, last 28 days", f"{recent.revenue.sum() / birds:,.0f}" if birds else "-")
+    c.metric("Days since last sale", (date.today() - sales.datesold.max()).days)
+
+    st.subheader("How each batch sold")
+    st.caption("Recorded sales. 'Sold in 3 days' counts from the first sale date.")
+    st.table(batch_table(batches, sales, deaths).head(8).set_index("Batch"))
+
+    st.subheader("Who takes your birds")
+    top3 = sales.groupby("buyerid").quantitysold.sum().nlargest(3).sum() / sales.quantitysold.sum()
+    st.metric("Share taken by your top 3 buyers", f"{top3:.0%}")
+    table = buyer_table(sales, calls).set_index("Buyer")
+    st.table(table.head(10))
+    if len(table) > 10:
+        with st.expander("All buyers"):
+            st.table(table)
+
+    st.subheader("Sales channels")
+    ch = sales.groupby("channel")[["quantitysold", "revenue"]].sum()
+    ch["Avg price"] = (ch.revenue / ch.quantitysold).map("{:,.0f}".format)
+    ch["revenue"] = ch.revenue.map("{:,.0f}".format)
+    st.table(ch.rename(columns={"quantitysold": "Birds", "revenue": "Revenue"}))
+
+    st.subheader("Price by month")
+    month = sales.groupby(pd.to_datetime(sales.datesold).dt.strftime("%Y-%m"))[["revenue", "quantitysold"]].sum()
+    st.line_chart((month.revenue / month.quantitysold).rename("Avg price per bird"))
+
+# ============================================================================
 # SESSION STATE
 # ============================================================================
 
@@ -210,7 +307,7 @@ with st.sidebar:
         ('summary',      '💵 Summary'),
         ('operations',   '⚙️ Operations'),
         ('statements',   '📄 Statements'),
-        ('intelligence', '🧠 Intelligence'),
+        ('intelligence', '🛒 Market'),
     ]
     for tab_id, label in NAV:
         if st.button(label, key=f"nav_{tab_id}", use_container_width=True):
@@ -382,6 +479,7 @@ mortality_df = fetch_data(f"""
     SELECT mortalityid, batchid, daterecorded, quantitydied, reason
     FROM public.daily_mortality
     WHERE 1=1 {strict_filter}
+    AND reason IS DISTINCT FROM 'Stolen'
     AND daterecorded BETWEEN {ds} AND {de}
 """)
 
@@ -1500,72 +1598,17 @@ elif st.session_state.current_tab == 'statements':
         st.error(f"Statements error: {e}")
 
 elif st.session_state.current_tab == 'intelligence':
+    market_conn = None
     try:
-        st.markdown("## 🧠 Market Intelligence")
-
-        c1, c2, c3, c4 = st.columns(4)
-        with c1: st.markdown(mcard("Unique Buyers", M['unique_buyers'], "active"), unsafe_allow_html=True)
-        with c2:
-            cc = "#ef4444" if M['concentration'] > 75 else "#f59e0b" if M['concentration'] > 60 else "#10b981"
-            st.markdown(mcard("Concentration", f"{M['concentration']:.0f}%", "Top 3 buyers", cc), unsafe_allow_html=True)
-        with c3: st.markdown(mcard("Avg Price", f"TZS {M['avg_price']:,.0f}", "per bird"), unsafe_allow_html=True)
-        with c4:
-            sc = "#10b981" if M['demand_score'] >= 80 else "#f59e0b" if M['demand_score'] >= 60 else "#ef4444"
-            st.markdown(mcard("Demand Score", M['demand_score'], "/100", sc), unsafe_allow_html=True)
-
-        if sales_df.empty:
-            st.info("📌 No sales recorded yet — buyer intelligence will appear after first sale")
-        else:
-            c1, c2 = st.columns(2)
-
-            with c1:
-                st.markdown("### Buyer Volume Ranking")
-                buyer_df = sales_df.groupby('buyername').agg(
-                    birds=('quantitysold','sum'),
-                    revenue=('totalrevenue','sum'),
-                    transactions=('saleid','count')
-                ).sort_values('birds', ascending=False).reset_index()
-
-                fig = go.Figure(go.Bar(
-                    x=buyer_df['birds'].head(10),
-                    y=buyer_df['buyername'].head(10),
-                    orientation='h',
-                    marker_color=['#ef4444' if i == 0 else '#f59e0b' if i < 3 else '#10b981'
-                                  for i in range(min(10, len(buyer_df)))],
-                    text=[f"TZS {float(r)/1e6:.1f}M" for r in buyer_df['revenue'].head(10)],
-                    textposition='outside'
-                ))
-                fig.update_layout(**PLOT_LAYOUT, height=320,
-                                  xaxis_title="Birds Sold",
-                                  margin=dict(l=10,r=80,t=10,b=10))
-                st.plotly_chart(fig, use_container_width=True)
-
-            with c2:
-                st.markdown("### Revenue Share")
-                top_buyers = buyer_df.head(6)
-                if len(buyer_df) > 6:
-                    others_rev = float(buyer_df.iloc[6:]['revenue'].sum())
-                    others_row = pd.DataFrame([{'buyername': 'Others', 'revenue': others_rev}])
-                    top_buyers = pd.concat([top_buyers, others_row], ignore_index=True)
-
-                fig2 = go.Figure(go.Pie(
-                    labels=top_buyers['buyername'],
-                    values=top_buyers['revenue'],
-                    hole=0.5, textinfo='percent',
-                ))
-                fig2.update_layout(**PLOT_LAYOUT, height=320,
-                                   margin=dict(l=10,r=10,t=10,b=10))
-                st.plotly_chart(fig2, use_container_width=True)
-
-            st.markdown("### Buyer Detail")
-            buyer_df['Revenue'] = buyer_df['revenue'].apply(lambda x: f"TZS {float(x):,.0f}")
-            buyer_df['Avg Price/Bird'] = (buyer_df['revenue'].astype(float) / buyer_df['birds'].astype(float)).apply(lambda x: f"TZS {x:,.0f}")
-            buyer_df = buyer_df.rename(columns={'buyername':'Buyer','birds':'Birds','transactions':'Transactions'})
-            st.dataframe(buyer_df[['Buyer','Birds','Revenue','Transactions','Avg Price/Bird']],
-                         use_container_width=True, hide_index=True)
-
+        st.markdown("## 🛒 Market")
+        st.caption("Covers all batches. The sidebar filters do not apply here.")
+        market_conn = psycopg2.connect(os.getenv("DATABASE_URL"))
+        render_market(market_conn)
     except Exception as e:
-        st.error(f"Intelligence error: {e}")
+        st.error(f"Market error: {e}")
+    finally:
+        if market_conn:
+            market_conn.close()
 
 # ============================================================================
 # FOOTER
