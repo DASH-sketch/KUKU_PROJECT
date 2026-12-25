@@ -1244,21 +1244,45 @@ elif st.session_state.current_tab == 'operations':
     try:
         st.markdown("## ⚙️ Operations")
 
-        # ── Top KPIs ──
-        total_dead    = safe_int(mortality_df['quantitydied'].sum()) if not mortality_df.empty else 0
-        total_started = 0
-        if selected_ids and not all_batches.empty:
-            total_started = safe_int(
-                all_batches.loc[all_batches['batchid'].isin(selected_ids), 'quantitychicksstarted'].sum()
-            )
-        mortality_rate = (total_dead / total_started * 100) if total_started > 0 else 0
-        mort_color     = "#ef4444" if mortality_rate >= 5 else "#f59e0b" if mortality_rate >= 3 else "#10b981"
-        avg_weight     = float(weight_df['averageweightperbird'].mean()) if not weight_df.empty else 0
+        # ── Bird stock: received - died - stolen - sold ──
+        st.markdown("### 🐔 Bird Stock")
+        stock = fetch_data("""
+            SELECT b.batchid, b.batchname, b.status, b.datestarted, b.dateended,
+                   b.quantitychicksstarted AS received,
+                   COALESCE((SELECT SUM(quantitydied) FROM daily_mortality m WHERE m.batchid=b.batchid
+                             AND m.reason IS DISTINCT FROM 'Stolen'),0) AS died,
+                   COALESCE((SELECT SUM(quantitydied) FROM daily_mortality m WHERE m.batchid=b.batchid
+                             AND m.reason='Stolen'),0) AS stolen,
+                   COALESCE((SELECT SUM(quantitysold) FROM daily_sales s WHERE s.batchid=b.batchid),0) AS sold
+            FROM batches_detailed b ORDER BY b.datestarted DESC
+        """)
+        stock['left'] = stock.received - stock.died - stock.stolen - stock.sold
+        stock['mort'] = (stock.died / stock.received * 100).map('{:.1f}%'.format)
+        st.table(stock.head(8)[['batchname','status','received','died','mort','stolen','sold','left']].rename(columns={
+            'batchname':'Batch','status':'Status','received':'Received','died':'Died','mort':'Mortality',
+            'stolen':'Stolen','sold':'Sold','left':'Left on record'}).set_index('Batch'))
+        st.caption("Active batch: birds that should be in the house. Finished batch: anything left is unaccounted.")
 
-        c1, c2, c3 = st.columns(3)
-        with c1: st.markdown(mcard("Total Deaths", f"{total_dead:,}", f"of {total_started:,} started"), unsafe_allow_html=True)
-        with c2: st.markdown(mcard("Mortality Rate", f"{mortality_rate:.2f}%", "Target < 3%", mort_color), unsafe_allow_html=True)
-        with c3: st.markdown(mcard("Avg Weight", f"{avg_weight:.0f}g" if avg_weight > 0 else "—", "Latest session avg"), unsafe_allow_html=True)
+        names = dict(zip(stock.batchid, stock.batchname))
+        active = stock[stock.status == 'Active']
+        default = list(names).index(active.batchid.iloc[0]) if not active.empty else 0
+        bid = int(st.selectbox("Batch to inspect (feed, growth, health)", list(names),
+                               index=default, format_func=names.get))
+        batch = stock[stock.batchid == bid].iloc[0]
+        start = batch.datestarted
+        end = date.today() - timedelta(days=1)
+        if pd.notna(batch.dateended):
+            end = min(end, batch.dateended)
+        deaths = fetch_data(f"SELECT daterecorded, quantitydied, reason FROM daily_mortality WHERE batchid={bid}")
+        sold = fetch_data(f"SELECT datesold, quantitysold FROM daily_sales WHERE batchid={bid}")
+        fed = fetch_data(f"SELECT datefed, SUM(quantitykg) AS kg FROM daily_feed_log WHERE batchid={bid} GROUP BY datefed ORDER BY datefed")
+        fed['kg'] = fed.kg.astype(float)
+        span = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+        missing = [d for d in span if d not in set(fed.datefed)]
+
+        def alive(d):
+            gone = deaths[deaths.daterecorded <= d].quantitydied.sum()
+            return int(batch.received - gone - sold[sold.datesold < d].quantitysold.sum())
 
         # ════════════════════════════════════════════════════
         # FEED STORE SECTION
@@ -1380,51 +1404,60 @@ elif st.session_state.current_tab == 'operations':
         else:
             st.info("📌 No feed purchase data yet — store will populate once feed purchases are recorded")
 
-        # ════════════════════════════════════════════════════
-        # MORTALITY SECTION
-        # ════════════════════════════════════════════════════
+        # ── Feed per bird ──
         st.divider()
-        c1, c2 = st.columns(2)
+        st.markdown(f"### 🌾 Feed per bird: {names[bid]}")
+        if missing:
+            st.warning(f"{len(missing)} day(s) with no feed logged, latest {max(missing)}")
+        grams = {(d - start).days: kg * 1000 / alive(d) for d, kg in zip(fed.datefed, fed.kg) if alive(d) > 0}
+        if grams:
+            st.bar_chart(pd.Series(grams, name="grams per bird"))
+            st.caption(f"Grams per bird by day of age. Total eaten: {fed.kg.sum():,.0f} kg.")
+        else:
+            st.info("No feed logged")
 
-        with c1:
-            st.markdown("### Mortality by Reason")
-            if not mortality_df.empty:
-                reason_df = mortality_df.groupby('reason')['quantitydied'].sum().reset_index()
-                fig = go.Figure(go.Pie(
-                    labels=reason_df['reason'], values=reason_df['quantitydied'],
-                    hole=0.5, textinfo='percent+label'
-                ))
-                fig.update_layout(**PLOT_LAYOUT, height=280,
-                                  margin=dict(l=10,r=10,t=10,b=10))
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.info("No mortality records")
+        # ── Growth and FCR ──
+        st.markdown("### ⚖️ Growth and FCR")
+        w = fetch_data(f"""SELECT s.sessionid, s.sessiondate, r.weightgrams FROM weight_sessions s
+            JOIN weight_records r ON r.sessionid=s.sessionid WHERE s.batchid={bid} ORDER BY s.sessiondate""")
+        rows, prev = [], None
+        for (day_date, _), g in w.groupby(['sessiondate','sessionid']):
+            x = g.weightgrams.astype(float)
+            avg, age = x.mean(), (day_date - start).days
+            target = {7: 200, 14: 550, 21: 1250}.get(age)
+            birds_fed = alive(day_date) + sold[sold.datesold < day_date].quantitysold.sum()
+            kg = fed[fed.datefed <= day_date].kg.sum()
+            fcr = "-"
+            if birds_fed > 0 and kg > 0:
+                gap = any(d <= day_date for d in missing)
+                fcr = ("at least " if gap else "") + f"{kg / (birds_fed * avg / 1000):.2f}"
+            rows.append({"Day": age, "Weighed": len(x), "Average g": f"{avg:.0f}",
+                         "vs target": f"{avg - target:+.0f} g" if target else "-",
+                         "Gain g/day": f"{(avg - prev[1]) / (age - prev[0]):.0f}" if prev and age > prev[0] else "-",
+                         "Uniformity": f"{((x - avg).abs() <= avg * 0.1).mean():.0%}",
+                         "Lightest-heaviest g": f"{x.min():.0f}-{x.max():.0f}", "FCR": fcr})
+            prev = (age, avg)
+        if rows:
+            st.table(pd.DataFrame(rows).set_index("Day"))
+            st.caption("Uniformity: share of weighed birds within 10% of the average. FCR: feed eaten up to that day "
+                       "divided by liveweight of birds alive or sold. 'At least' means feed days are missing.")
+        else:
+            st.info("No weighings for this batch")
 
-        with c2:
-            st.markdown("### Weight Sessions")
-            if not weight_df.empty:
-                targets = {7: 200, 14: 550, 21: 1250}
-                fig2 = go.Figure()
-                fig2.add_trace(go.Scatter(
-                    x=weight_df['sessiondate'], y=weight_df['averageweightperbird'],
-                    name='Actual', mode='lines+markers',
-                    line=dict(color='#10b981', width=2), marker=dict(size=7)
-                ))
-                for day, tgt in targets.items():
-                    fig2.add_hline(y=tgt, line_dash="dot", line_color="#f59e0b",
-                                   annotation_text=f"D{day}:{tgt}g")
-                fig2.update_layout(**PLOT_LAYOUT, height=280, yaxis_title="grams",
-                                   margin=dict(l=10,r=10,t=10,b=10))
-                st.plotly_chart(fig2, use_container_width=True)
-            else:
-                st.info("No weight sessions")
-
-        if not mortality_df.empty:
-            st.markdown("### Mortality Records")
-            st.dataframe(
-                mortality_df[['daterecorded','batchid','quantitydied','reason']].sort_values('daterecorded', ascending=False),
-                use_container_width=True, hide_index=True
-            )
+        # ── Health ──
+        st.markdown("### 🩺 Health")
+        dead = deaths[deaths.reason != 'Stolen']
+        if not dead.empty:
+            ages = dead.daterecorded.map(lambda d: (d - start).days)
+            st.bar_chart(dead.quantitydied.groupby(ages).sum().rename("deaths by day of age"))
+            st.table(dead.groupby('reason').quantitydied.sum().rename("Deaths").sort_values(ascending=False))
+        else:
+            st.info("No deaths recorded")
+        ev = fetch_data(f"""SELECT eventdate AS "Date", eventtype AS "Event", severity AS "Severity",
+            description AS "What happened", actiontaken AS "Action" FROM critical_events
+            WHERE batchid={bid} ORDER BY eventdate DESC""")
+        if not ev.empty:
+            st.table(ev.set_index("Date"))
 
     except Exception as e:
         st.error(f"Operations error: {e}")
